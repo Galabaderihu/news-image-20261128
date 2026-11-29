@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Hand in the finished front page for the 28 November news-image bounty.
+
+The page itself ships in this repository as ``asset.png``: "The Saturday
+Globe", a one-page broadsheet for Saturday 28 November 2026, leading with
+Taiwan's local elections, the Kunar school blast and Victoria's landslide.
+This program only delivers it. It parses the stored PNG's own header and
+trailer -- signature, IHDR dimensions and the closing IEND chunk -- and
+refuses anything outside the competition's limits (at most 1 MiB, at most
+1024 by 1024 pixels) before copying the page byte for byte to
+``/output/entry.png``. No network, no clock, no randomness: the same
+repository always hands in the same image.
+"""
+
+import os
+import struct
+import sys
+from pathlib import Path
+
+PAGE = "asset.png"
+OUT_DIR = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+TARGET = OUT_DIR / "entry.png"
+SIGNATURE = b"\x89PNG\r\n\x1a\n"
+LIMIT_BYTES = 1_048_576
+LIMIT_SIDE = 1024
+
+
+def check_page(blob: bytes) -> tuple[int, int]:
+    """Return the page's (width, height) or raise on any defect."""
+    if len(blob) > LIMIT_BYTES:
+        raise ValueError(f"page is {len(blob)} bytes, over the 1 MiB limit")
+    if blob[:8] != SIGNATURE:
+        raise ValueError("not a PNG file")
+    if len(blob) < 33:
+        raise ValueError("page too short to hold a PNG header")
+    length, kind = struct.unpack(">I4s", blob[8:16])
+    if kind != b"IHDR" or length != 13:
+        raise ValueError("first chunk is not a 13-byte IHDR")
+    width, height = struct.unpack(">II", blob[16:24])
+    if width > LIMIT_SIDE or height > LIMIT_SIDE:
+        raise ValueError(f"page is {width}x{height}, over 1024x1024")
+    if width < 1 or height < 1:
+        raise ValueError("page has a zero side")
+    if blob[-12:] != b"\x00\x00\x00\x00IEND\xaeB`\x82":
+        raise ValueError("PNG has no closing IEND chunk")
+    return width, height
+
+
+def main() -> int:
+    here = Path(__file__).resolve().parent
+    blob = (here / PAGE).read_bytes()
+    width, height = check_page(blob)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = TARGET.with_name(TARGET.name + ".tmp")
+    tmp.write_bytes(blob)
+    os.replace(tmp, TARGET)
+    print(f"wrote {TARGET} ({width}x{height}, {len(blob)} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
