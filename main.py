@@ -5,16 +5,18 @@ The page itself ships in this repository as ``asset.png``: "The Saturday
 Globe", a one-page broadsheet for Saturday 28 November 2026, leading with
 Taiwan's local elections, the Kunar school blast and Victoria's landslide.
 This program only delivers it. It parses the stored PNG's own header and
-trailer -- signature, IHDR dimensions and the closing IEND chunk -- and
-refuses anything outside the competition's limits (at most 1 MiB, at most
-1024 by 1024 pixels) before copying the page byte for byte to
-``/output/entry.png``. No network, no clock, no randomness: the same
-repository always hands in the same image.
+trailer -- signature, IHDR dimensions and the closing IEND chunk -- walks
+the whole chunk chain checking every chunk's CRC, and refuses anything
+outside the competition's limits (at most 1 MiB, exactly 1024 by 1024
+pixels) before copying the page byte for byte to ``/output/entry.png``.
+No network, no clock, no randomness: the same repository always hands in
+the same image.
 """
 
 import os
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 PAGE = "asset.png"
@@ -22,11 +24,17 @@ OUT_DIR = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
 TARGET = OUT_DIR / "entry.png"
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
 LIMIT_BYTES = 1_048_576
-LIMIT_SIDE = 1024
+PAGE_SIDE = 1024
 
 
 def check_page(blob: bytes) -> tuple[int, int]:
-    """Return the page's (width, height) or raise on any defect."""
+    """Return the page's (width, height) or raise on any defect.
+
+    Besides the header and trailer, the whole chunk chain is walked and
+    every chunk's CRC is verified, so a file truncated or corrupted in
+    the middle is refused even when its first and last bytes look right.
+    The page must be exactly 1024 by 1024: the competition's fixed size.
+    """
     if len(blob) > LIMIT_BYTES:
         raise ValueError(f"page is {len(blob)} bytes, over the 1 MiB limit")
     if blob[:8] != SIGNATURE:
@@ -37,13 +45,30 @@ def check_page(blob: bytes) -> tuple[int, int]:
     if kind != b"IHDR" or length != 13:
         raise ValueError("first chunk is not a 13-byte IHDR")
     width, height = struct.unpack(">II", blob[16:24])
-    if width > LIMIT_SIDE or height > LIMIT_SIDE:
-        raise ValueError(f"page is {width}x{height}, over 1024x1024")
-    if width < 1 or height < 1:
-        raise ValueError("page has a zero side")
+    if (width, height) != (PAGE_SIDE, PAGE_SIDE):
+        raise ValueError(
+            f"page is {width}x{height}, not the required 1024x1024"
+        )
     if blob[-12:] != b"\x00\x00\x00\x00IEND\xaeB`\x82":
         raise ValueError("PNG has no closing IEND chunk")
-    return width, height
+    pos = 8
+    while pos < len(blob):
+        if pos + 8 > len(blob):
+            raise ValueError("chunk header runs past the end of the file")
+        chunk_len, chunk_kind = struct.unpack(">I4s", blob[pos:pos + 8])
+        end = pos + 8 + chunk_len + 4
+        if end > len(blob):
+            raise ValueError(f"{chunk_kind!r} chunk runs past the end of the file")
+        stored_crc, = struct.unpack(">I", blob[end - 4:end])
+        actual_crc = zlib.crc32(blob[pos + 4:end - 4]) & 0xFFFFFFFF
+        if stored_crc != actual_crc:
+            raise ValueError(f"{chunk_kind!r} chunk fails its CRC check")
+        pos = end
+        if chunk_kind == b"IEND":
+            if pos != len(blob):
+                raise ValueError("trailing bytes after the IEND chunk")
+            return width, height
+    raise ValueError("PNG has no IEND chunk")
 
 
 def main() -> int:
